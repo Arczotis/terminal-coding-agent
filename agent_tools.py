@@ -1,0 +1,170 @@
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path, PurePosixPath
+
+SPECS = {
+    "Glob": ("按相对路径模式查找文件，如 **/*.py", ("pattern",)),
+    "Grep": ("按字面文本搜索仓库，返回路径、行号和片段", ("text",)),
+    "ReadFile": ("读取工作区内的 UTF-8 文件", ("path",)),
+    "WriteFile": ("创建新文件，已有文件请用 EditFile", ("path", "content")),
+    "EditFile": ("替换文件中唯一匹配的一段原文", ("path", "old", "new")),
+    "Bash": ("在仓库根目录运行命令，需要用户确认", ("command",)),
+    "run_tests": ("运行用户配置的验收测试，需要用户确认", ()),
+}
+tools = [
+    {"type": "function", "function": {"name": name, "description": desc, "parameters": {
+        "type": "object", "properties": {k: {"type": "string"} for k in keys},
+        "required": list(keys), "additionalProperties": False,
+    }}}
+    for name, (desc, keys) in SPECS.items()
+]
+SKIP = {"__pycache__", "node_modules", "venv"}
+LIMIT = 1_000_000
+
+
+def excluded(name):
+    return (name.startswith(".") or name in SKIP or
+            name.lower().endswith((".pem", ".key", ".p12", ".pfx")))
+
+
+def confirm(command, root):
+    print(f"执行目录 {root}\n完整命令 {command!r}")
+    try:
+        return input("允许此次执行？[y/N] ").strip().lower() == "y"
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+class Workspace:
+    def __init__(self, root, test_command=None):
+        self.root = Path(root).resolve(strict=True)
+        if not self.root.is_dir():
+            raise ValueError("工作区必须是目录")
+        self.default_tests = test_command is None
+        self.test_command = test_command or shlex.join([sys.executable, "-m", "unittest", "discover", "-v"])
+
+        self.handlers = {
+            "Glob": self.glob, "Grep": self.grep,
+            "ReadFile": self.read_file, "WriteFile": self.write_file,
+            "EditFile": self.edit_file, "Bash": self.shell, "run_tests": self.run_tests,
+        }
+
+    def path(self, raw):
+        rel = Path(raw)
+        if not rel.parts or rel.is_absolute() or ".." in rel.parts or any(excluded(p) for p in rel.parts):
+            raise ValueError("请选择工作区内可访问的相对路径")
+        dest = self.root / rel
+        if dest.resolve() != dest:
+            raise ValueError("不支持通过符号链接访问文件")
+        return dest
+
+    def files(self):
+        for folder, dirs, names in os.walk(self.root):
+            dirs[:] = sorted(d for d in dirs if not excluded(d) and not (Path(folder) / d).is_symlink())
+            for name in sorted(names):
+                path = Path(folder) / name
+                if not excluded(name) and not path.is_symlink() and path.is_file():
+                    yield path
+
+    def glob(self, pattern):
+        if not pattern:
+            raise ValueError("搜索条件不能为空")
+        matches = (p.relative_to(self.root).as_posix() for p in self.files()
+                   if PurePosixPath(p.relative_to(self.root)).full_match(pattern))
+        return search_results(matches)
+
+    def grep(self, text):
+        if not text:
+            raise ValueError("搜索条件不能为空")
+        return search_results(self.matching_lines(text))
+
+    def matching_lines(self, text):
+        for path in self.files():
+            if path.stat().st_size > LIMIT:
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except UnicodeDecodeError:
+                continue
+            for number, line in enumerate(lines, 1):
+                if text in line:
+                    yield f"{path.relative_to(self.root)}:{number}: {line[:300]}"
+
+    def read_file(self, path):
+        target = self.path(path)
+        if not target.is_file() or target.stat().st_size > LIMIT:
+            raise ValueError("只支持读取和编辑 1 MB 以内的普通文件")
+        return target.read_bytes().decode("utf-8")
+
+    def write_file(self, path, content):
+        target = self.path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("x", encoding="utf-8") as file:
+            file.write(content)
+        return "已创建文件"
+
+    def edit_file(self, path, old, new):
+        source = self.read_file(path)
+        if not old or old == new or source.count(old) != 1:
+            raise ValueError("旧文本必须唯一且更改前后应不同")
+        self.path(path).write_bytes(source.replace(old, new, 1).encode("utf-8"))
+        return "已修改文件"
+
+    def run_tests(self):
+        result = self.shell(self.test_command, fresh_python_cache=self.default_tests)
+        if (self.default_tests and result["returncode"] == 0
+                and not re.search(r"^Ran [1-9]\d* tests? in ", result["output"], re.M)):
+            return {"returncode": 1, "output": "没有检测到已运行的 unittest 用例。请检查测试入口。"}
+        return result
+
+    def shell(self, command, *, fresh_python_cache=False):
+        if not confirm(command, self.root):
+            return {"returncode": 1, "output": "用户未允许执行，请停止该操作", "denied": True}
+        env = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "TMPDIR") if k in os.environ}
+        with tempfile.TemporaryDirectory() as cache, tempfile.TemporaryFile() as log:
+            if fresh_python_cache:
+                env["PYTHONPYCACHEPREFIX"] = cache
+            proc = subprocess.Popen(["/bin/bash", "-c", command], cwd=self.root, env=env,
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                return {"returncode": 1, "output": "命令超过 60 秒，已终止"}
+            size = log.tell()
+            log.seek(max(0, size - 16000))
+            output = log.read().decode("utf-8", errors="replace")
+        return {"returncode": proc.returncode, "output": ("[仅保留末尾输出]\n" if size > 16000 else "") + output}
+
+    def dispatch(self, name, arguments):
+        try:
+            args = json.loads(arguments)
+            keys = SPECS[name][1]
+            if not isinstance(args, dict) or set(args) != set(keys) or not all(isinstance(v, str) for v in args.values()):
+                raise ValueError(f"{name} 需要字符串参数 {keys}")
+            result = self.handlers[name](**args)
+            if isinstance(result, str):
+                output = result[:16000] + ("\n[输出已截断]" if len(result) > 16000 else "")
+                return {"returncode": 0, "output": output}
+            return result
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            return {"returncode": 1, "output": str(exc)}
+
+
+
+def search_results(matches):
+    hits = []
+    for match in matches:
+        hits.append(match)
+        if len(hits) == 100:
+            hits.append("已达 100 条上限，请缩小范围")
+            break
+    return "\n".join(hits) or "没有匹配项"

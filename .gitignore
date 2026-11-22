@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 虚拟环境
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
+
+# 敏感文件
+.env
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 本地演示残留
+context-demo-*/
