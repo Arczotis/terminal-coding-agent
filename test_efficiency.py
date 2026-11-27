@@ -6,6 +6,7 @@ from pathlib import Path
 from agent_tools import Workspace
 from context_window import recall
 from log_view import fold_test_logs
+from main import Verification
 
 
 class EfficiencyTests(unittest.TestCase):
@@ -39,3 +40,15 @@ class EfficiencyTests(unittest.TestCase):
         self.assertIn("Recall #2", projected["output"])
         self.assertNotIn("test_a", projected["output"])
         self.assertEqual(json.loads(recall(history, 2)["output"])["content"], record)
+
+    def test_failure_only_blocks_completion_after_an_edit(self):
+        state = Verification()
+        state.record("run_tests", {"returncode": 1})
+        self.assertFalse(state.needs_test)
+        state.record("EditFile", {"returncode": 0})
+        state.record("run_tests", {"returncode": 1})
+        self.assertTrue(state.needs_test)
+        state.record("run_tests", {"returncode": 0, "denied": True})
+        self.assertTrue(state.needs_test)
+        state.record("run_tests", {"returncode": 0})
+        self.assertFalse(state.needs_test)

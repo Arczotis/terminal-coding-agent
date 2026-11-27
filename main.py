@@ -70,8 +70,8 @@ class Verification:
         if ((name in ("WriteFile", "EditFile") and result["returncode"] == 0)
                 or (name == "Bash" and not denied)):
             self.needs_test = True
-        if name == "run_tests" and not denied:
-            self.needs_test = result["returncode"] != 0
+        if name == "run_tests" and not denied and result["returncode"] == 0:
+            self.needs_test = False
 
 
 def execute_batch(calls, workspace, messages, verification, step, checkpoint, mcp=None, view=None):
