@@ -12,6 +12,7 @@ from agent_tools import Workspace, tools
 from memory import HELP as MEMORY_HELP, Memory, request_history
 from project_skills import discover_skills, skill_prompt
 from tool_search import MCPView
+from log_view import fold_test_logs
 from sessions import Session
 from compaction import Summary, MODEL
 from context_window import DEFAULT_BUDGET, estimate, RECALL, TEST_REMINDER, build_window, recall, show_window
@@ -119,11 +120,15 @@ def run_turn(client, messages, verification, workspace, checkpoint=lambda messag
         summary = Summary()
     for step in range(1, 9):
         schemas = [*MODEL_TOOLS, *view.schemas()]
-        active = request_history(messages, memory_text)
+        history_with_instructions = request_history(messages, memory_text)
+        active = fold_test_logs(history_with_instructions)
         if client is not None and summary.compact(client, active, schemas, budget):
             checkpoint(messages, verification.needs_test)
         window = build_window(active, schemas, budget, verification.needs_test, summary)
         if trace:
+            saved = estimate(history_with_instructions) - estimate(active)
+            if saved:
+                print(f'[测试日志] 本轮少发送约 {saved} tokens，原文可用 Recall 回查。')
             if mcp:
                 full = estimate([*MODEL_TOOLS, *mcp.schemas])
                 print(f"[MCP 工具说明] 全量 {full} → 本轮 {estimate(schemas)} tokens（含内置工具，本地估算）")
@@ -238,7 +243,7 @@ def chat(client, workspace, session, resume, budget=DEFAULT_BUDGET, trace=False,
             continue
         if task == "/context":
             try:
-                active = request_history(messages, instructions())
+                active = fold_test_logs(request_history(messages, instructions()))
                 window = build_window(active, schemas, budget, verification.needs_test, session.summary)
                 print(f"历史 {len(messages)} 条；完整估算 {window.original}，发送估算 {window.sent}，预算 {budget} tokens")
             except ValueError as exc:
