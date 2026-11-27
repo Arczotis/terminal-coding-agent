@@ -22,6 +22,7 @@ OPTIONAL = {
         "start_line": {"type": "integer", "minimum": 1, "description": "首行，行号从1起"},
         "end_line": {"type": "integer", "minimum": 1, "description": "末行，含该行"},
     },
+    "Grep": {"pattern": {"type": "string", "description": "仅搜匹配此工作区 glob 的文件"}},
 }
 tools = [
     {"type": "function", "function": {"name": name, "description": desc, "parameters": {
@@ -85,13 +86,15 @@ class Workspace:
                    if PurePosixPath(p.relative_to(self.root)).full_match(pattern))
         return search_results(matches)
 
-    def grep(self, text):
+    def grep(self, text, pattern=None):
         if not text:
             raise ValueError("搜索条件不能为空")
-        return search_results(self.matching_lines(text))
+        return search_results(self.matching_lines(text, pattern))
 
-    def matching_lines(self, text):
+    def matching_lines(self, text, pattern=None):
         for path in self.files():
+            if pattern is not None and not PurePosixPath(path.relative_to(self.root)).full_match(pattern):
+                continue
             if path.stat().st_size > LIMIT:
                 continue
             try:
