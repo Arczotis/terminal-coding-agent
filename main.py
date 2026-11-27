@@ -10,6 +10,7 @@ from openai import APIError, OpenAI
 
 from agent_tools import Workspace, tools
 from memory import HELP as MEMORY_HELP, Memory, request_history
+from project_skills import discover_skills, skill_prompt
 from sessions import Session
 from compaction import Summary, MODEL
 from context_window import DEFAULT_BUDGET, RECALL, TEST_REMINDER, build_window, recall, show_window
@@ -183,6 +184,11 @@ def chat(client, workspace, session, resume, budget=DEFAULT_BUDGET, trace=False,
     # /compact 和 /context 都按 budget 算账，工具清单大小必须与实际请求一致。
     schemas = [*MODEL_TOOLS, *(mcp.schemas if mcp else [])]
     memory = Memory(workspace.root)
+    catalog = discover_skills(workspace)
+
+    def instructions():
+        return "\n\n".join(filter(None, [memory.prompt(), skill_prompt(catalog)]))
+
     if resume:
         messages, needs_test, interrupted = session.restore()
         verification = Verification(needs_test)
@@ -207,6 +213,9 @@ def chat(client, workspace, session, resume, budget=DEFAULT_BUDGET, trace=False,
             except (ValueError, sqlite3.Error) as exc:
                 print(exc)
             continue
+        if task == "/skills":
+            print(catalog or "当前工作区没有技能。")
+            continue
         if task == "/exit":
             break
         if task.split(maxsplit=1)[:1] == ["/compact"]:
@@ -216,13 +225,14 @@ def chat(client, workspace, session, resume, budget=DEFAULT_BUDGET, trace=False,
             continue
         if task == "/context":
             try:
-                active = request_history(messages, memory.prompt())
+                active = request_history(messages, instructions())
                 window = build_window(active, schemas, budget, verification.needs_test, session.summary)
                 print(f"历史 {len(messages)} 条；完整估算 {window.original}，发送估算 {window.sent}，预算 {budget} tokens")
             except ValueError as exc:
                 print(exc)
             continue
         if task == "/help":
+            print("/skills 查看工作区技能")
             print(MEMORY_HELP)
             print("/compact [保留重点] 总结会话，/context 查看上下文预算，/help 显示帮助，/exit 结束会话。可查找、读写仓库文件，运行命令和验收测试。")
             continue
@@ -232,7 +242,7 @@ def chat(client, workspace, session, resume, budget=DEFAULT_BUDGET, trace=False,
         session.save(messages, verification.needs_test)
         try:
             run_turn(client, messages, verification, workspace, session.save, budget, trace=trace,
-                     summary=session.summary, memory_text=memory.prompt(), mcp=mcp)
+                     summary=session.summary, memory_text=instructions(), mcp=mcp)
         except KeyboardInterrupt:
             print("\n已中断，使用会话 ID 可恢复。")
             return

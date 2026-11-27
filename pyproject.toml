@@ -9,4 +9,5 @@ dependencies = [
     "mcp>=1.14,<2",
     "mcp-server-time>=2026.10.10",
     "openai>=3.52,<4",
+    "pyyaml>=6,<7",
 ]
