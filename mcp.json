@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "time": {
+      "command": "${PYTHON}",
+      "args": [
+        "-I",
+        "-m",
+        "mcp_server_time"
+      ]
+    }
+  }
+}
