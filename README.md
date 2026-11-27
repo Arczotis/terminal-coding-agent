@@ -66,7 +66,7 @@ uv run main.py --workspace /path/to/your/repo
 
 ```
 python main.py [--workspace DIR] [--test-command CMD] [--resume ID]
-               [--context-budget N] [--trace-context]
+               [--context-budget N] [--trace-context] [--mcp-config FILE | --mcp-time]
 ```
 
 | 参数 | 说明 |
@@ -75,12 +75,15 @@ python main.py [--workspace DIR] [--test-command CMD] [--resume ID]
 | `--test-command` | 验收命令。不传则用 `python -m unittest discover -v` |
 | `--resume ID` | 继续指定会话（启动时会打印 32 位 ID） |
 | `--context-budget` | 单次请求的输入 token 预算，默认 16000，下限 2000 |
+| `--mcp-config FILE` | 加载指定文件的所有 stdio MCP 服务 |
+| `--mcp-time` | 启动时间 MCP 服务，自动发现查时钟和换算时区两个工具 |
 | `--trace-context` | 每轮打印上下文取舍表：每条消息是"原文/首尾节选/摘要/仅存本地" |
 
 会话内命令：
 
 | 命令 | 作用 |
 |---|---|
+| `/skills` | 列出本次启动时发现的工作区技能和用途 |
 | `/help` | 显示命令与能力说明 |
 | `/context` | 查看历史条数、完整估算、本轮发送估算与预算 |
 | `/compact [保留重点]` | 手动让模型整理交接摘要，可指定关注点 |
@@ -93,6 +96,7 @@ python main.py [--workspace DIR] [--test-command CMD] [--resume ID]
 
 ```
 main.py             对话主循环：流式接收、批执行、验收状态机
+mcp_tools.py        读取配置，发现各服务的工具，按名称把请求发回对应服务
 agent_tools.py      工具定义（SPECS）与工作区边界、Bash 执行、测试验收
 context_window.py   请求裁剪：预算估算、分级取舍、Recall 原文回查
 compaction.py       模型写的增量交接摘要
@@ -142,7 +146,31 @@ demo_context.py     真实模型跑一遍上下文裁剪的演示脚本
 
 快照本身是原子写：临时文件 + `fsync` + `os.replace`。但这只能保证读的人拿到完整的一版；源码和快照是两份文件，一次替换无法把两边一起提交 —— 所以实现的目标是"避免盲目重放"，没有承诺任意 shell 命令只生效一次。
 
+## 项目技能
+
+把技能放到目标工作区的 `skills/<名称>/SKILL.md`。文件顶部用两行 `---` 围住 YAML，填写与目录同名的 `name` 和说明适用任务的 `description`，正文写具体做法。启动时扫描目录，每轮模型能看到简介，命中后通过已有的 ReadFile 取正文。新增技能后重启 Agent。
+
+在本项目运行 `uv run --locked main.py --mcp-config mcp.json`，输入 `/skills` 查看目录，然后问“明天上海虹桥到杭州东，上午九点以后最早有二等座的高铁是哪一趟？”观察终端的 ReadFile 和后续查票调用。
+
+## 接入 MCP 服务
+
+在项目目录运行 `uv run --locked main.py --mcp-config mcp.json`。随附的配置同时启动时间和 12306 服务。查票示例使用 Node.js 的 `npx`，首次启动会下载指定版本的 npm 包。可以输入“用 12306 查明天上海虹桥到杭州东的一趟高铁，告诉我出发时间和二等座余票”。
+
+新增本地标准输入输出（stdio）服务时，在 `mcp.json` 的 `mcpServers` 中增加一项，填写服务名、`command` 和 `args`，重新启动 Agent 即可。可选的 `env` 指定该进程的环境变量。`cwd` 相对于配置文件目录，默认就是该目录。命令写成 `${PYTHON}` 时使用 Agent 当前的 Python 解释器。
+
+启动时 Agent 逐个获取服务的工具清单。比如模型选择 `mcp_rail_get-tickets`，Agent 就找到 rail 的连接，向它发送原名 `get-tickets` 和模型生成的参数。用户在终端能看到这次调用，会话记录里保留工具返回的原文。
+
+### MCP 工具说明按需加载
+
+使用 `--mcp-tools auto|search|full` 选择加载方式。默认 auto 在 MCP 工具定义合计超过本地估算 600 tokens 时启用搜索。运行 `uv run --locked main.py --mcp-config mcp.json --trace-context` 查看每轮公开的工具及工具说明大小。加 `--mcp-tools full` 可用同一道题对照原来的全量模式。
+
+Agent 连接时仍在本地保存所有定义。搜索模式在模型的工具清单中加入 SearchMCP。名称目录较短时直接附在搜索说明里，超过 600 个字符时可以空查询分页浏览。模型可以指定完整名称，也可以按名称和用途里的关键词搜索。匹配结果最多三个，从下一次请求开始提供原始参数定义。再次命中会替换上次选择，每条新的用户任务从空选择开始。搜索本身只在本地执行。
+
+一次真实的查票对照中，全量模式发了 3 次请求，按需模式发了 5 次。累加各轮输入的本地估算，分别为 13,810 和 11,739 tokens。这个数字包括对话历史和工具说明，额外搜索轮次会影响收益；它是单次实验记录。
+
 ## 演示与测试
+
+运行 `uv run --locked main.py --mcp-time`，看到工具名称后输入“请用时间 MCP 换算今天上海 23:30 对应的东京日期和时间”。终端会打印模型选择的工具和参数。Agent 启动独立的时间服务，通过标准输入输出获取工具清单（`tools/list`），再把模型选中的调用发给服务（`tools/call`）。东京时间应为次日 00:30。
 
 ```bash
 # 真实模型 + 临时工作区，跑一遍上下文裁剪（会打印取舍表和真实文件对比）
@@ -150,7 +178,7 @@ uv run demo_context.py --budget 4500
 uv run demo_context.py --step          # 每轮按回车
 
 # 单测
-uv run python -m unittest discover -v   # 17 个用例
+uv run python -m unittest discover -v
 ```
 
 测试集中在边界条件上，不是覆盖率摆设：
@@ -159,6 +187,7 @@ uv run python -m unittest discover -v   # 17 个用例
 - `test_context_window.py` — 断言发出请求严格小于预算、工具调用与结果不拆散、`Recall` 翻页能拼回原文；
 - `test_compaction.py` — 分块失败时不推进边界、保留旧摘要、手动侧重可重写历史；
 - `test_workspace.py` — 越界路径、点文件、符号链接、重复创建、拒绝后整批取消、零用例不算验收；
+- `test_mcp_tools.py` — 启动真实服务，验证工具发现、跨日换算和错误回传。
 - `test_memory.py` — 作用域隔离与"记忆不进会话记录"。
 
 ## 已知限制
