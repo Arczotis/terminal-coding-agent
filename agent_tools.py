@@ -17,9 +17,15 @@ SPECS = {
     "Bash": ("在仓库根目录运行命令，需要用户确认", ("command",)),
     "run_tests": ("运行用户配置的验收测试，需要用户确认", ()),
 }
+OPTIONAL = {
+    "ReadFile": {
+        "start_line": {"type": "integer", "minimum": 1, "description": "首行，行号从1起"},
+        "end_line": {"type": "integer", "minimum": 1, "description": "末行，含该行"},
+    },
+}
 tools = [
     {"type": "function", "function": {"name": name, "description": desc, "parameters": {
-        "type": "object", "properties": {k: {"type": "string"} for k in keys},
+        "type": "object", "properties": {**{k: {"type": "string"} for k in keys}, **OPTIONAL.get(name, {})},
         "required": list(keys), "additionalProperties": False,
     }}}
     for name, (desc, keys) in SPECS.items()
@@ -96,11 +102,20 @@ class Workspace:
                 if text in line:
                     yield f"{path.relative_to(self.root)}:{number}: {line[:300]}"
 
-    def read_file(self, path):
+    def read_file(self, path, start_line=None, end_line=None):
         target = self.path(path)
         if not target.is_file() or target.stat().st_size > LIMIT:
             raise ValueError("只支持读取和编辑 1 MB 以内的普通文件")
-        return target.read_bytes().decode("utf-8")
+        text = target.read_bytes().decode("utf-8")
+        if start_line is None and end_line is None:
+            return text
+        first = start_line if start_line is not None else 1
+        if first < 1 or (end_line is not None and end_line < first):
+            raise ValueError("行号须从 1 开始，末行不能小于首行")
+        lines = text.splitlines(keepends=True)
+        if first > len(lines):
+            raise ValueError(f"文件共 {len(lines)} 行，首行超出范围")
+        return "".join(lines[first - 1:end_line])
 
     def write_file(self, path, content):
         target = self.path(path)
@@ -148,7 +163,14 @@ class Workspace:
         try:
             args = json.loads(arguments)
             keys = SPECS[name][1]
-            if not isinstance(args, dict) or set(args) != set(keys) or not all(isinstance(v, str) for v in args.values()):
+            options = OPTIONAL.get(name, {})
+            if not isinstance(args, dict) or set(keys) - args.keys() or args.keys() - keys - options.keys():
+                raise ValueError(f"{name} 必需参数 {keys}，可选参数 {tuple(options)}")
+            for key in args.keys() & options.keys():
+                expected = int if options[key]["type"] == "integer" else str
+                if type(args[key]) is not expected:
+                    raise ValueError(f"{key} 需要 {options[key]['type']}")
+            if not all(isinstance(args[key], str) for key in keys):
                 raise ValueError(f"{name} 需要字符串参数 {keys}")
             result = self.handlers[name](**args)
             if isinstance(result, str):
