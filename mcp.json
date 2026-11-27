@@ -2,11 +2,11 @@
   "mcpServers": {
     "time": {
       "command": "${PYTHON}",
-      "args": [
-        "-I",
-        "-m",
-        "mcp_server_time"
-      ]
+      "args": ["-I", "-m", "mcp_server_time"]
+    },
+    "rail": {
+      "command": "npx",
+      "args": ["-y", "12306-mcp@0.3.10"]
     }
   }
 }
