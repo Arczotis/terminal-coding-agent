@@ -11,9 +11,10 @@ from openai import APIError, OpenAI
 from agent_tools import Workspace, tools
 from memory import HELP as MEMORY_HELP, Memory, request_history
 from project_skills import discover_skills, skill_prompt
+from tool_search import MCPView
 from sessions import Session
 from compaction import Summary, MODEL
-from context_window import DEFAULT_BUDGET, RECALL, TEST_REMINDER, build_window, recall, show_window
+from context_window import DEFAULT_BUDGET, estimate, RECALL, TEST_REMINDER, build_window, recall, show_window
 
 MODEL_TOOLS = [*tools, RECALL]
 
@@ -72,8 +73,9 @@ class Verification:
             self.needs_test = result["returncode"] != 0
 
 
-def execute_batch(calls, workspace, messages, verification, step, checkpoint, mcp=None):
+def execute_batch(calls, workspace, messages, verification, step, checkpoint, mcp=None, view=None):
     """执行同一条回复里的工具调用；有调用被拒绝时返回 False。"""
+    advertised = set(view.selected) if view and view.deferred else None
     denied = False
     for call in calls:
         name = call["function"]["name"]
@@ -86,6 +88,10 @@ def execute_batch(calls, workspace, messages, verification, step, checkpoint, mc
                 result = recall(messages, **json.loads(args))
             except (TypeError, ValueError) as exc:
                 result = {"returncode": 1, "output": str(exc)}
+        elif view and view.deferred and name == "SearchMCP":
+            result = view.search(args)
+        elif mcp and name in mcp.names and advertised is not None and name not in advertised:
+            result = {"returncode": 1, "output": "请先用 SearchMCP 加载这个工具，再于下一轮调用。"}
         elif mcp and name in mcp.names:
             # MCP 分支必须排在 workspace 之前：未知名字进 workspace.dispatch 会被当成
             # 未知工具返回错误。mcp 可能为 None，所以先判 mcp 再判 names。
@@ -107,16 +113,21 @@ def execute_batch(calls, workspace, messages, verification, step, checkpoint, mc
 
 
 def run_turn(client, messages, verification, workspace, checkpoint=lambda messages, needs_test: None,
-             budget=DEFAULT_BUDGET, trace=False, responder=None, summary=None, memory_text="", mcp=None):
+             budget=DEFAULT_BUDGET, trace=False, responder=None, summary=None, memory_text="", mcp=None, mcp_mode="auto"):
+    view = MCPView(mcp.schemas if mcp else [], mcp_mode)
     if summary is None:
         summary = Summary()
     for step in range(1, 9):
-        schemas = [*MODEL_TOOLS, *(mcp.schemas if mcp else [])]
+        schemas = [*MODEL_TOOLS, *view.schemas()]
         active = request_history(messages, memory_text)
         if client is not None and summary.compact(client, active, schemas, budget):
             checkpoint(messages, verification.needs_test)
         window = build_window(active, schemas, budget, verification.needs_test, summary)
         if trace:
+            if mcp:
+                full = estimate([*MODEL_TOOLS, *mcp.schemas])
+                print(f"[MCP 工具说明] 全量 {full} → 本轮 {estimate(schemas)} tokens（含内置工具，本地估算）")
+                print("  已公开 MCP 工具：" + (", ".join(view.selected) or "无" if view.deferred else "全部"))
             show_window(window, active, budget, step)
         elif window.compacted:
             print(f"[上下文] 估算 {window.original} → {window.sent} tokens")
@@ -133,7 +144,7 @@ def run_turn(client, messages, verification, workspace, checkpoint=lambda messag
             checkpoint(messages, verification.needs_test)
             continue
 
-        if not execute_batch(reply["tool_calls"], workspace, messages, verification, step, checkpoint, mcp):
+        if not execute_batch(reply["tool_calls"], workspace, messages, verification, step, checkpoint, mcp, view):
             print("此次请求已停止。")
             return
     print("达到本轮步数上限，可以输入下一条指令。")
@@ -150,6 +161,8 @@ def main():
     mcp_flags = parser.add_mutually_exclusive_group()
     mcp_flags.add_argument("--mcp-config", metavar="FILE", help="读取 JSON 配置并连接 MCP 服务")
     mcp_flags.add_argument("--mcp-time", action="store_true", help="连接时间 MCP 服务")
+    parser.add_argument("--mcp-tools", choices=("auto", "search", "full"), default="auto",
+                        help="MCP 工具说明加载策略，默认在清单较大时按需搜索")
     args = parser.parse_args()
     if args.context_budget < 2000:
         parser.error("--context-budget 至少为 2000")
@@ -175,14 +188,14 @@ def main():
                     raise ValueError("MCP 依赖缺失，请先运行 uv sync") from exc
                 print("[MCP] 已发现 " + ", ".join(mcp.names))
             chat(client, workspace, session, resume=args.resume is not None,
-                 budget=args.context_budget, trace=args.trace_context, mcp=mcp)
+                 budget=args.context_budget, trace=args.trace_context, mcp=mcp, mcp_mode=args.mcp_tools)
     except (ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
 
 
-def chat(client, workspace, session, resume, budget=DEFAULT_BUDGET, trace=False, mcp=None):
+def chat(client, workspace, session, resume, budget=DEFAULT_BUDGET, trace=False, mcp=None, mcp_mode="auto"):
     # /compact 和 /context 都按 budget 算账，工具清单大小必须与实际请求一致。
-    schemas = [*MODEL_TOOLS, *(mcp.schemas if mcp else [])]
+    schemas = [*MODEL_TOOLS, *MCPView(mcp.schemas if mcp else [], mcp_mode).schemas()]
     memory = Memory(workspace.root)
     catalog = discover_skills(workspace)
 
@@ -242,7 +255,7 @@ def chat(client, workspace, session, resume, budget=DEFAULT_BUDGET, trace=False,
         session.save(messages, verification.needs_test)
         try:
             run_turn(client, messages, verification, workspace, session.save, budget, trace=trace,
-                     summary=session.summary, memory_text=instructions(), mcp=mcp)
+                     summary=session.summary, memory_text=instructions(), mcp=mcp, mcp_mode=mcp_mode)
         except KeyboardInterrupt:
             print("\n已中断，使用会话 ID 可恢复。")
             return
