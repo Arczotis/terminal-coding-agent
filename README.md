@@ -2,24 +2,19 @@
 
 一个跑在终端里的 Python coding agent：用自然语言描述问题，模型自己在本仓库里搜索、读文件、改代码、跑测试，直到验收通过。
 
-项目不依赖任何 agent 框架，只用了 OpenAI 兼容 SDK 加标准库。核心讨论点不在"能不能调工具"，而在三个容易被忽略的地方：**工具边界**、**上下文预算**、**中断恢复**。
+交互界面用 Rich 显示工具进度、执行确认和模型回复。在普通终端中，回复会逐步出现，完成后显示排版好的正文和代码。重定向输出时会保留纯文本流。
 
+一次审查的工具记录示例：
+
+```text
+你 ❯ /review agent_tools.py
+  01  Glob  **/agent_tools.py
+      ✓ 完成
+  02  ReadFile  agent_tools.py
+      ✓ 已读取 198 行
 ```
-你 > 修复 geometry.py 的周长计算，保留函数接口
-[1] Glob {"pattern":"**/*.py"}
-  返回码 0
-[1] ReadFile {"path":"geometry.py"}
-  返回码 0
-[1] run_tests {}
-执行目录 /path/to/repo
-完整命令 '/usr/bin/python3 -m unittest discover -v'
-允许此次执行？[y/N] y
-  返回码 1
-[2] EditFile {"path":"geometry.py","old":"return w + h","new":"return 2 * (w + h)"}
-  返回码 0
-[2] run_tests {}
-  返回码 0
-```
+
+输入 `/help` 查看内置命令和项目命令，输入 `/context` 查看当前上下文占用。
 
 ## 特性
 
@@ -66,6 +61,7 @@ uv run main.py --workspace /path/to/your/repo
 
 ```
 python main.py [--workspace DIR] [--test-command CMD] [--resume ID]
+               [--max-rounds N] [--command-timeout 秒]
                [--context-budget N] [--trace-context] [--mcp-config FILE | --mcp-time]
 ```
 
@@ -73,6 +69,8 @@ python main.py [--workspace DIR] [--test-command CMD] [--resume ID]
 |---|---|
 | `--workspace` | 目标仓库，默认当前目录。所有文件工具的根，`Bash` 的工作目录 |
 | `--test-command` | 验收命令。不传则用 `python -m unittest discover -v` |
+| `--max-rounds` | 主助手每次最多运行几轮，默认 24。达到上限显示进度和测试状态，输入“继续”接着做 |
+| `--command-timeout` | Bash 和测试的时限，默认 600 秒。运行中显示最新输出，Ctrl+C 可取消 |
 | `--resume ID` | 继续指定会话（启动时会打印 32 位 ID） |
 | `--context-budget` | 单次请求的输入 token 预算，默认 16000，下限 2000 |
 | `--mcp-config FILE` | 加载指定文件的所有 stdio MCP 服务 |
@@ -90,23 +88,68 @@ python main.py [--workspace DIR] [--test-command CMD] [--resume ID]
 | `/memory` | 查看 `user` 与 `project` 两组偏好 |
 | `/memory set user\|project 名称 内容` | 写入偏好（单组上限 900 字节） |
 | `/memory forget user\|project 名称` | 删除单条偏好 |
+| `/diff` | 查看最近一次任务通过 EditFile 和 WriteFile 产生的差异 |
+| `/undo` | 撤回这些编辑，保留编辑前的本地内容和 Git 暂存区。先检查全部文件，有冲突就列出路径 |
 | `/exit` | 结束会话 |
+
+“继续”沿用未完成任务的编辑记录。发送新任务后，记录切换到新任务。用 `--resume` 恢复会话后也能查看或撤回最近一次任务的编辑。撤回后需要重新验收。Bash、测试、外部工具和独立草稿中的改动需要分别核对。
 
 ## 模块结构
 
 ```
 main.py             对话主循环：流式接收、批执行、验收状态机
-mcp_tools.py        读取配置，发现各服务的工具，按名称把请求发回对应服务
+execution.py        批执行与验收状态：同批拒绝即取消、改文件后置位 needs_test
 agent_tools.py      工具定义（SPECS）与工作区边界、Bash 执行、测试验收
 context_window.py   请求裁剪：预算估算、分级取舍、Recall 原文回查
 compaction.py       模型写的增量交接摘要
 sessions.py         会话快照、文件锁、中断标注与恢复
+task_changes.py     单次任务的编辑记录，支撑 /diff 与 /undo
 memory.py           跨会话偏好（SQLite），只注入请求不落会话
 model_config.py     API key 解析：环境变量 → macOS 钥匙串
+model_wait.py       等待模型时的进度提示
+terminal_ui.py      Rich 界面：工具进度、确认卡片、上下文取舍表
+log_view.py         折叠测试日志里的成功项，原文留在本地
+tool_search.py      MCP 工具说明按需加载
+mcp_tools.py        读取配置，发现各服务的工具，按名称把请求发回对应服务
+agent_hooks.py      PreToolUse / PostToolUse 回调、只读模式、事件记录
+write_policy.py     按路径 glob 控制写入：deny > ask > allow
+explorer.py         只读探查助手：单项调查、并行调查、仓库导览
+draft_worktree.py   在独立 Git 工作树里试做修改
+project_skills.py   发现 skills/<名称>/SKILL.md 并生成简介
+slash_commands.py   内置命令与 commands/ 下的项目命令
 demo_context.py     真实模型跑一遍上下文裁剪的演示脚本
+bench_efficiency.py 真实模型跑四组输入量对照实验
+evals/              评测：bugfix 端到端修复、issue_triage 分级
 ```
 
-请求链路很短：`main.run_turn` → `build_window` → 模型 → `execute_batch` → `Workspace.dispatch` → `SPECS` 里对应的方法。
+一次请求的完整链路：
+
+```text
+用户输入
+   │
+   ▼
+main.chat ──► slash_commands 解析 /命令 与 commands/*.md 项目命令
+   │
+   ▼
+run_turn ──► context_window.build_window   按预算裁剪历史（原文 / 节选 / 摘要 + Recall 编号）
+   │        └► compaction.Summary          超阈值时由小模型写交接摘要
+   ▼
+模型（流式）──► stream_reply                拼装同一条回复里的多个 tool_calls
+   │
+   ▼
+execution.execute_batch ──► agent_hooks.PreToolUse（只读模式 / 写入规则 / 评测保护）
+   │
+   ├─► agent_tools.Workspace        Glob / Grep / ReadFile / WriteFile / EditFile / Bash / run_tests
+   ├─► tool_search + mcp_tools      SearchMCP 与外部 MCP 服务
+   ├─► explorer.Explore             只读子助手，单项或并行，各自独立对话
+   └─► draft_worktree.DraftChange   在独立 Git 工作树里试做修改
+   │
+   ▼
+Verification.record ──► 改过文件就置位 needs_test，不重跑 run_tests 结束不了这一轮
+   │
+   ▼
+sessions.Session.save              每个工具结果落盘一次，中断后据此恢复
+```
 
 ## 三个设计取舍
 
@@ -146,6 +189,50 @@ demo_context.py     真实模型跑一遍上下文裁剪的演示脚本
 
 快照本身是原子写：临时文件 + `fsync` + `os.replace`。但这只能保证读的人拿到完整的一版；源码和快照是两份文件，一次替换无法把两边一起提交 —— 所以实现的目标是"避免盲目重放"，没有承诺任意 shell 命令只生效一次。
 
+## Hook 与只读审查
+
+运行 `uv run --locked main.py --read-only --trace-hooks`，可以先输入 `/review main.py` 查看工具事件。再要求 Agent 用 EditFile 修改某个文件，可以看到执行前的拦截。两个参数独立，单用 `--trace-hooks` 也能观察普通会话。
+
+`PreToolUse` 在分派前触发，只读回调允许 Glob、Grep、ReadFile、Recall、SearchMCP 和 Explore。拒绝后会话记录保存拒绝原因，同批后续调用标记为取消。每条工具结果保存之后触发 `PostToolUse`。开启追踪时，SessionStart、SessionEnd 和工具事件会追加到启动时显示的 JSONL 文件。只读设置作用于本次启动的模型工具，恢复会话时按需再次传入。要增加规则，在 `Hooks.before_tool` 注册接收调用并返回拒绝原因的 Python 函数；记录事件用 `observers`。
+
+## 按路径控制写入权限
+
+在项目目录运行 `uv run --locked main.py --write-rules write-rules.json --trace-hooks`。示例配置允许直接写入 `src/**`，写 `tests/**` 或任意 `test_*.py` 前显示完整操作并询问，拒绝写入 `release/**`。每次确认只对应一次调用。
+
+规则路径相对于 `--workspace`，按大小写不敏感的 glob 匹配。优先级为 `deny > ask > allow`，未命中时使用 `default`（缺省为 `ask`）。例如 `src/test_math.py` 同时符合允许和询问规则，实际会询问。`--read-only` 在这些规则之前生效。路径策略作用于 EditFile 和 WriteFile；通过 Bash、测试进程或 MCP 服务发生的写入由各自的执行环境控制。
+
+## 新会话的仓库导览
+
+运行 CLI 后先等待输入。收到会话的第一条有效任务时，`--sub-model` 指定的子助手会先查看目录，按需读 README、配置、源码入口或测试，并写一份带文件路径的简短导览。主模型从导览开始工作。问到某行原文或当前值时，它再直接读对应文件核实。空行、`/help` 和 `/exit` 不触发导览。导览期间可按 Ctrl+C 跳过；已有导览的会话恢复时直接复用，尚未接收任务的空会话仍会在首条任务时触发。
+
+## 让子 Agent 查代码
+
+直接描述目标，例如“帮我追一下从输入一条指令到调用模型的完整路径”。主模型会选择直接查文件，或将多步调查交给 Explore。助手在独立对话里搜索源码，只把简短报告交回主会话。Explore 随 CLI 提供，在没有 `commands/` 的工作区也能使用。
+
+主模型默认使用 `sensenova-6.8-flash`，助手默认使用 `sensenova-6.8-flash-lite`。通过 `--model 名称 --sub-model 名称` 可分别指定。助手可搜索、读取文件及回查自己的工具结果，每次委派最多请求模型 5 轮，最后一轮整理已取得的证据和未核实的部分。调查失败会把原因交回主模型。适合需要翻多个文件才能回答的独立问题；已知文件和行号时主模型直接读更省一次交接。
+
+### 同时查两个独立问题
+
+例如“长期偏好怎样进入下一次模型请求？会话中断后怎样恢复工具结果？分别指出入口和测试。”这两个问题可各自沿源码取证，主模型会根据现有证据决定分工。并行时，终端会标出每一路正在用的工具、单路耗时和整批耗时。项目模板 `/explore` 和 `/parallel` 可用于显式指定分工、对比运行过程。
+
+主 Agent 用一次 Explore 传入 `{"tasks":["追踪长期偏好的读写及测试","追踪会话恢复及测试"]}`。每路都有自己的对话记录；等待一路模型回复时，其他路可以继续请求模型。只读工具和 Hook 仍在 CLI 主线程执行。最多同时调查三个问题，结果按派发顺序交回。如果一路模型请求失败，报告会同时列出失败原因和其他路已经查到的证据。有前后依赖的步骤仍然依次执行，例如先定位失败用例，再根据失败原因调查实现。
+
+## 让助手在 Git 工作树里试做修改
+
+用普通模式打开一个已有提交的 Git 仓库，直接说“在独立目录里试做这个修复，跑已有测试，把差异给我”。主 Agent 可以调用 `DraftChange`。每次调用从当时的 `HEAD` 创建一棵独立工作树，由 `--sub-model` 指定的助手编辑。未提交的本地修改留在原目录。
+
+助手使用已有的文件工具，写入规则和测试确认作用于草稿目录。最后一次编辑之后测试通过，程序即交回工作树路径、基准提交和差异预览。退出、测试失败或拒绝执行后，已经创建的工作树也会保留。用 `git worktree list` 找到目录，用 `git -C <目录> diff HEAD` 查看完整改动。此步骤交付的是未提交的草稿，合并由用户另行决定。当前每次委派处理一项修改，并行调查仍走 Explore。
+
+## 工具返回后等待模型
+
+工具返回码为 0 表示本次工具调用成功。终端接下来显示 `[模型] 正在请求回复…`，长时间无可见输出时每 15 秒显示已等待时间。主程序设置 60 秒网络读写超时，单次流式请求最多等待 180 秒。中断前已写入会话的工具结果可继续使用。在当前提示符输入“继续审查”；如已退出，用启动时打印的 `--resume ID` 恢复，再输入“继续审查”。
+
+## 项目命令
+
+在目标工作区的 `commands/` 下创建 Markdown 文件，文件名就是命令名。例如 `commands/review.md` 对应 `/review main.py`。启动时收集名称，可以用 `/help` 查看。调用时读取正文，把 `$ARGUMENTS` 换成命令名后面的整段文字，再按普通用户任务发送并保存到会话。带占位符的命令需要参数；没有占位符时，附加参数会放在正文末尾。
+
+编辑已有模板会在下次调用时生效，新增文件后重启。内置命令优先。项目命令沿用普通对话的工具权限。
+
 ## 项目技能
 
 把技能放到目标工作区的 `skills/<名称>/SKILL.md`。文件顶部用两行 `---` 围住 YAML，填写与目录同名的 `name` 和说明适用任务的 `description`，正文写具体做法。启动时扫描目录，每轮模型能看到简介，命中后通过已有的 ReadFile 取正文。新增技能后重启 Agent。
@@ -167,6 +254,31 @@ demo_context.py     真实模型跑一遍上下文裁剪的演示脚本
 Agent 连接时仍在本地保存所有定义。搜索模式在模型的工具清单中加入 SearchMCP。名称目录较短时直接附在搜索说明里，超过 600 个字符时可以空查询分页浏览。模型可以指定完整名称，也可以按名称和用途里的关键词搜索。匹配结果最多三个，从下一次请求开始提供原始参数定义。再次命中会替换上次选择，每条新的用户任务从空选择开始。搜索本身只在本地执行。
 
 一次真实的查票对照中，全量模式发了 3 次请求，按需模式发了 5 次。累加各轮输入的本地估算，分别为 13,810 和 11,739 tokens。这个数字包括对话历史和工具说明，额外搜索轮次会影响收益；它是单次实验记录。
+
+## 评测
+
+两套评测，回答两个不同的问题。判定都独立于模型的自述。
+
+| 评测 | 回答什么 | 判定方式 |
+|---|---|---|
+| [evals/bugfix](evals/bugfix/README.md) | 给一段有 bug 的代码，一次修对的概率是多少 | 评测脚本自己重跑仓库自带的测试，并核对测试文件没被改动 |
+| [evals/issue_triage](evals/issue_triage/README.md) | 把 issue 判成缺陷还是功能请求、定几级，准不准 | 与维护者打的标签逐题对照 |
+
+修 bug 评测用的是真实主循环：30 个冻结夹具（easy 10 / medium 8 / hard 12），每个是一段小仓库、一份只描述现象的缺陷报告和一份参考修复。三组对照——完整 Agent、关掉验收闸门、连测试文件都不给模型看——用来分别量出产品表现、闸门的贡献，以及"照着测试改"这条捷径占多少便宜。
+
+| 方案 | pass@1 | 说明 |
+|---|---:|---|
+| gate | 30/30 | 完整 Agent，测试可见 |
+| nogate | 30/30 | 关掉验收闸门；模型 30 次里有 29 次自己就跑了测试 |
+| hidden | 28/30 | 工作区里只有源码；12 条自己补了测试 |
+
+结论有两点：验收闸门在这批夹具上没有额外贡献，它的价值是兜底；测试可见时模型有一部分是照着测试修的，所以前两组的 100% 不等于修 bug 能力 100%。hidden 组失败的两条分别是漏掉边界输入、改了返回类型而没看调用方。
+
+```bash
+.venv/bin/python evals/bugfix/run.py --check       # 只核对夹具，不需要密钥
+.venv/bin/python evals/bugfix/run.py --modes gate nogate
+.venv/bin/python evals/bugfix/score.py --errors     # 从已存结果复算，不需要密钥
+```
 
 ## 演示与测试
 
@@ -193,7 +305,7 @@ uv run python -m unittest discover -v
 ## 已知限制
 
 - 只在 macOS / Linux 验证（`fcntl` 文件锁），Windows 需换锁实现。
-- 依赖商汤 `sensenova-6.8-flash-lite`，换模型要改 `compaction.MODEL` 与 `main.py` 里的 base URL。
+- CLI 使用商汤兼容接口。主模型和探查助手可在启动时分别指定，上下文摘要仍使用原先的轻量模型。
 - 工具执行是串行的；改成并行后，"后续调用一定没执行"这个推断会失效，需要按调用粒度记录状态。
 - `estimate` 是启发式估算，预算接近上限时仍可能被厂商判定超长。
 - 不做强沙箱：`Bash` 以当前用户权限运行，隔离需要容器或独立执行环境。
