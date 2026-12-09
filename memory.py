@@ -4,6 +4,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import terminal_ui as ui
+
 
 HELP = "/memory 查看；/memory set user|project 名称 内容；/memory forget user|project 名称"
 LIMIT_BYTES = 900  # Bound the prompt space occupied by each scope.
@@ -32,12 +34,7 @@ class Memory:
     def command(self, task):
         parts = task.split(maxsplit=4)
         if len(parts) == 1:
-            for scope, values in self.entries().items():
-                print(f"[{scope}]")
-                for name, value in values.items():
-                    print(f"  {name} = {value}")
-                if not values:
-                    print("  （空）")
+            ui.memory_view(self.entries(), LIMIT_BYTES)
             return
         if (len(parts) < 4 or parts[2] not in ("user", "project")
                 or (parts[1], len(parts)) not in {("set", 5), ("forget", 4)}):
@@ -47,13 +44,14 @@ class Memory:
         with closing(sqlite3.connect(self.database)) as db, db:
             if action == "forget":
                 result = db.execute("DELETE FROM preferences WHERE scope=? AND name=?", (scope_id, name))
-                print("已删除。" if result.rowcount else "未找到该条记忆。")
+                ui.status("记忆", "已删除。" if result.rowcount else "未找到该条记忆。",
+                          tone="success" if result.rowcount else "muted")
                 return
             db.execute("INSERT OR REPLACE INTO preferences VALUES (?, ?, ?)", (scope_id, name, parts[4]))
             stored = dict(db.execute("SELECT name, value FROM preferences WHERE scope=?", (scope_id,)))
             if len(json.dumps(stored, ensure_ascii=False).encode()) > LIMIT_BYTES:
                 raise ValueError("这一组记忆超过容量，请缩短内容或先删除旧条目。")
-        print(f"已保存 [{scope}] {name}。")
+        ui.status("记忆", f"已保存 [{scope}] {name}。", tone="success")
 
     def prompt(self):
         entries = self.entries()

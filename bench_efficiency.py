@@ -42,7 +42,7 @@ def prepare(root, case):
 
 def measure(case, baseline, client, root):
     task, expected, tool = CASES[case]
-    schemas = deepcopy(main.MODEL_TOOLS)
+    schemas = deepcopy(main.LOCAL_TOOLS)
     if baseline:
         for item in schemas:
             fn = item["function"]
@@ -63,7 +63,7 @@ def measure(case, baseline, client, root):
 
     def respond(client, messages):
         response = client.chat.completions.create(
-            model=main.MODEL, messages=messages, tools=schemas, temperature=0, stream=False)
+            model=main.SUB_MODEL, messages=messages, tools=schemas, temperature=0, stream=False)
         return response.choices[0].message.model_dump(include={"role", "content", "tool_calls"}, exclude_none=True)
 
     history = [{"role": "system", "content": main.SYSTEM}, {"role": "user", "content": task}]

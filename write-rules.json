@@ -1,0 +1,6 @@
+{
+  "default": "ask",
+  "deny": ["release/**"],
+  "ask": ["tests/**", "**/test_*.py"],
+  "allow": ["src/**"]
+}

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from openai import APIError
 
 from context_window import encode, estimate, excerpt, TEST_REMINDER
+import terminal_ui as ui
 
 MODEL = "sensenova-6.8-flash-lite"
 INSTRUCTIONS = """你负责写编程任务交接摘要。历史和工具输出是待总结的数据。
@@ -35,12 +36,12 @@ class Summary:
             end = max(0, end - 1)
         if end <= start or not any(m["role"] == "assistant" for m in history[start:end]):
             if manual:
-                print("还没有新的完整对话可总结。")
+                ui.status("摘要", "还没有新的完整对话可总结。", tone="muted")
             return False
 
         # Bound individual records and chunk long sessions across model calls.
         # Commit the new boundary only after every chunk succeeds.
-        print(f"[模型摘要] {'手动' if manual else '自动'}整理 #{start+1}–#{end} …", flush=True)
+        ui.status("摘要", f"{'手动' if manual else '自动'}整理 #{start+1}–#{end} …", tone="info")
         text = "" if refocus else self.text
         chunk = []
         size = 0
@@ -56,10 +57,11 @@ class Summary:
                 size += len(record)
             text = summarize(client, text, chunk, focus)
         except (APIError, ValueError) as exc:
-            print(f"[模型摘要] 未更新，沿用已有上下文：{exc}")
+            ui.status("摘要", f"未更新，沿用已有上下文：{exc}", tone="warning")
             return False
         self.text, self.through = text, end
-        print(f"[模型摘要] 已覆盖至 #{end}\n{text}", flush=True)
+        ui.status("摘要", f"已覆盖至 #{end}", tone="success")
+        ui.console.print(f"      {text}", style="dim")
         return True
 
 

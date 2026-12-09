@@ -6,7 +6,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path, PurePosixPath
+from contextlib import nullcontext
+
+from terminal_ui import approval, status
+
 
 SPECS = {
     "Glob": ("按相对路径模式查找文件，如 **/*.py", ("pattern",)),
@@ -33,6 +38,7 @@ tools = [
 ]
 SKIP = {"__pycache__", "node_modules", "venv"}
 LIMIT = 1_000_000
+DEFAULT_COMMAND_TIMEOUT = 600
 
 
 def excluded(name):
@@ -41,15 +47,19 @@ def excluded(name):
 
 
 def confirm(command, root):
-    print(f"执行目录 {root}\n完整命令 {command!r}")
+    approval(command, root)
     try:
-        return input("允许此次执行？[y/N] ").strip().lower() == "y"
+        return input().strip().lower() == "y"
     except (EOFError, KeyboardInterrupt):
         return False
 
 
 class Workspace:
-    def __init__(self, root, test_command=None):
+    def __init__(self, root, test_command=None, command_timeout=DEFAULT_COMMAND_TIMEOUT):
+        if command_timeout <= 0:
+            raise ValueError("命令时限必须大于零")
+        self.command_timeout = command_timeout
+        self.track_edit = None
         self.root = Path(root).resolve(strict=True)
         if not self.root.is_dir():
             raise ValueError("工作区必须是目录")
@@ -122,8 +132,11 @@ class Workspace:
 
     def write_file(self, path, content):
         target = self.path(path)
+        if target.exists():
+            raise FileExistsError(f"文件已存在：{path}")
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("x", encoding="utf-8") as file:
+        journal = self.track_edit(target, None, content) if self.track_edit else nullcontext()
+        with journal, target.open("x", encoding="utf-8") as file:
             file.write(content)
         return "已创建文件"
 
@@ -131,7 +144,11 @@ class Workspace:
         source = self.read_file(path)
         if not old or old == new or source.count(old) != 1:
             raise ValueError("旧文本必须唯一且更改前后应不同")
-        self.path(path).write_bytes(source.replace(old, new, 1).encode("utf-8"))
+        target = self.path(path)
+        edited = source.replace(old, new, 1)
+        journal = self.track_edit(target, source, edited) if self.track_edit else nullcontext()
+        with journal:
+            target.write_bytes(edited.encode("utf-8"))
         return "已修改文件"
 
     def run_tests(self):
@@ -151,16 +168,49 @@ class Workspace:
             proc = subprocess.Popen(["/bin/bash", "-c", command], cwd=self.root, env=env,
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                     start_new_session=True)
+            started = time.monotonic()
+            deadline = started + self.command_timeout
+            last_update = started
+            shown = 0
+            stopped = ""
+            cancelled = False
             try:
-                proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-                return {"returncode": 1, "output": "命令超过 60 秒，已终止"}
-            size = log.tell()
-            log.seek(max(0, size - 16000))
-            output = log.read().decode("utf-8", errors="replace")
-        return {"returncode": proc.returncode, "output": ("[仅保留末尾输出]\n" if size > 16000 else "") + output}
+                while proc.poll() is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        stopped = f"命令超过 {self.command_timeout} 秒，已终止"
+                        break
+                    try:
+                        proc.wait(timeout=min(1, remaining))
+                    except subprocess.TimeoutExpired:
+                        size = os.fstat(log.fileno()).st_size
+                        now = time.monotonic()
+                        if size > shown:
+                            start = max(shown, size - 2000)
+                            chunk = os.pread(log.fileno(), size - start, start)
+                            status("命令输出", chunk.decode(errors="replace").rstrip())
+                            shown = size
+                            last_update = now
+                        elif now - last_update >= 15:
+                            status("命令运行中", f"已用 {int(now - started)} 秒 · Ctrl+C 取消")
+                            last_update = now
+            except KeyboardInterrupt:
+                cancelled = True
+                stopped = "用户已取消命令"
+            finally:
+                if stopped or proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+            size = os.fstat(log.fileno()).st_size
+            output = os.pread(log.fileno(), 16000, max(0, size - 16000)).decode(errors="replace")
+        if size > 16000:
+            output = "[仅保留末尾输出]\n" + output
+        if stopped:
+            return {"returncode": 1, "output": stopped + "\n" + output, "cancelled": cancelled}
+        return {"returncode": proc.returncode, "output": output}
 
     def dispatch(self, name, arguments):
         try:

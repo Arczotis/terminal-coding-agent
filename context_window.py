@@ -1,7 +1,8 @@
 """Build a bounded request from an intact session transcript."""
 import json
-from collections import Counter
 from dataclasses import dataclass
+
+import terminal_ui as ui
 
 DEFAULT_BUDGET = 16000
 TEST_REMINDER = "请运行测试，失败则继续修复。"
@@ -160,20 +161,4 @@ def build_window(messages, schemas, budget, needs_test, summary=None):
 
 
 def show_window(window, history, budget, step):
-    print(f"\n[第 {step} 次模型请求前] 完整输入 ≈{window.original:,} → 本轮输入 ≈{window.sent:,}"
-          f" / {budget:,} tokens（含工具说明，本地估算）")
-    calls = {}
-    rows = []
-    for number, (msg, decision) in enumerate(zip(history, window.decisions), 1):
-        label = msg["role"]
-        if msg.get("tool_calls"):
-            for call in msg["tool_calls"]:
-                calls[call["id"]] = call["function"]["name"]
-            label = "请求 " + ", ".join(c["function"]["name"] for c in msg["tool_calls"])
-        elif label == "tool":
-            label = calls.get(msg["tool_call_id"], "工具") + " 结果"
-        rows.append(f"  #{number:<3} {decision:<5} | {label} | 原消息 ≈{estimate(msg):,} tokens")
-    if len(rows) > 24:
-        print(f"  较早的 {len(rows)-24} 条：", end="")
-        print(dict(Counter(window.decisions[:-24])))
-    print("\n".join(rows[-24:]), flush=True)
+    ui.trace_context_window(window, history, budget, step)

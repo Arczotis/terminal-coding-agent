@@ -3,7 +3,7 @@ import argparse
 import tempfile
 from pathlib import Path
 
-from model_config import sensenova_api_key
+from model_config import SUB_MODEL, sensenova_api_key
 
 from openai import OpenAI
 
@@ -48,7 +48,7 @@ def main():
             print("  发给模型的历史节选预览：", excerpt(summary["content"], 280), flush=True)
         if args.step:
             input("  回车继续本轮 > ")
-        return stream_reply(client, messages)
+        return stream_reply(client, messages, model=SUB_MODEL)
 
     with tempfile.TemporaryDirectory(prefix="context-demo-") as tmp:
         root = Path(tmp)

@@ -3,6 +3,8 @@ import re
 
 import yaml
 
+import terminal_ui as ui
+
 
 def read_description(path):
     with path.open(encoding="utf-8") as stream:
@@ -35,7 +37,7 @@ def discover_skills(workspace):
                 raise ValueError("需要普通文件")
             description = read_description(file)
         except (ValueError, OSError, yaml.YAMLError) as exc:
-            print(f"[技能] 已跳过 {rel}：{exc}")
+            ui.status("技能", f"已跳过 {rel}：{exc}", tone="warning")
             continue
         catalog.append(f"{rel} — {description}")
     return "\n".join(catalog)

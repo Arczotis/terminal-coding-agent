@@ -7,6 +7,7 @@ import tempfile
 import uuid
 from dataclasses import asdict
 
+from task_changes import TaskChanges
 from compaction import Summary
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,6 +16,7 @@ from pathlib import Path
 class Session:
     def __init__(self, directory, session_id, workspace, test_command):
         self.summary = Summary()
+        self.changes = TaskChanges()
         self.id = session_id
         self.path = directory / f"{session_id}.json"
         self.workspace = str(workspace)
@@ -40,7 +42,8 @@ class Session:
 
     def save(self, messages, needs_test):
         data = {"version": 1, "workspace": self.workspace, "test_command": self.test_command,
-                "messages": messages, "needs_test": needs_test, "summary": asdict(self.summary)}
+                "messages": messages, "needs_test": needs_test, "summary": asdict(self.summary),
+                "changes": asdict(self.changes)}
         with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
             try:
                 tmp.write(json.dumps(data, ensure_ascii=False).encode())
@@ -55,6 +58,7 @@ class Session:
         if data["version"] != 1 or data["workspace"] != self.workspace or data["test_command"] != self.test_command:
             raise ValueError("请用创建会话时的工作区和测试命令恢复")
         self.summary = Summary(**data.get("summary", {}))
+        self.changes = TaskChanges(**data.get("changes", {}))
         messages = data["messages"]
         needs_test = data["needs_test"]
         # Only the last tool-call batch can be incomplete.

@@ -3,6 +3,10 @@ import subprocess
 import sys
 
 
+MAIN_MODEL = "sensenova-6.8-flash"
+SUB_MODEL = "sensenova-6.8-flash-lite"
+
+
 def sensenova_api_key() -> str:
     key = os.getenv("SENSENOVA_API_KEY", "").strip()
     if key:
